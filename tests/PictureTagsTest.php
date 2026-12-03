@@ -12,6 +12,17 @@ namespace DOMUtilForWebPTests;
 use PHPUnit\Framework\TestCase;
 use DOMUtilForWebP\PictureTags;
 
+class PictureTagsQuoteInUrl extends PictureTags
+{
+    // replaceUrl is an extension point. What it returns must be escaped too
+    public function replaceUrl($url) {
+        if (!preg_match('#(png|jpe?g)$#', $url)) {
+            return;
+        }
+        return $url . '.webp?a=1&b="2';
+    }
+}
+
 class PictureTagsOnlyJpg extends PictureTags
 {
     public function replaceUrl($url) {
@@ -91,6 +102,226 @@ class PictureTagsTest extends TestCase
                 '<img srcset="src-and-srcset.jpg 1000w" src="3.jpg" class="webpexpress-processed">' .
             '</picture>'
         );
+    }
+
+    /**
+     * Parse the output of PictureTags::replace() with DOMDocument and return a list of
+     * [tagName, attributes] for every element in it.
+     *
+     * We deliberately parse the *result* rather than comparing strings: what matters for security
+     * is which attributes a browser will see, not how the string happens to look.
+     */
+    private static function parseElements($html)
+    {
+        $dom = new \DOMDocument();
+        @$dom->loadHTML($html);
+        $elements = [];
+        foreach ($dom->getElementsByTagName('*') as $element) {
+            $attributes = [];
+            foreach ($element->attributes as $attr) {
+                $attributes[$attr->nodeName] = $attr->nodeValue;
+            }
+            $elements[] = [$element->nodeName, $attributes];
+        }
+        return $elements;
+    }
+
+    /**
+     * Attribute values are entity-decoded when the <img> tag is parsed, and must be escaped again
+     * when the <picture> tag is built. Otherwise a quote in an attribute value (which is perfectly
+     * legal when written as &quot; in the input) breaks out of the attribute and lets an attacker
+     * inject new attributes, ie "onload". (CVE-2026-139941)
+     */
+    public function testAttributeValuesCannotBreakOutOfAttribute()
+    {
+        $payloads = [
+            // [html in, attribute that carries the payload, the value that attribute has once decoded]
+
+            // alt is copied verbatim to the <img> tag. This is the vector from the report
+            [
+                '<img src="1.jpg" alt="X&quot; onload=&quot;alert(1)&quot; x=&quot;">',
+                'alt',
+                'X" onload="alert(1)" x="',
+            ],
+            // class gets " webpexpress-processed" appended - still verbatim otherwise
+            [
+                '<img src="2.jpg" class="X&quot; onload=&quot;alert(1)&quot; x=&quot;">',
+                'class',
+                'X" onload="alert(1)" x=" webpexpress-processed',
+            ],
+            // the src ends up in both the <img> tag and (as srcset) in the <source> tag.
+            // It must end in "jpg", or the image is left alone
+            [
+                '<img src="3&quot; onload=&quot;alert(1)&quot; x=&quot;.jpg">',
+                'src',
+                '3" onload="alert(1)" x=".jpg',
+            ],
+            // srcset ends up in both the <img> tag and the <source> tag.
+            // No whitespace in the url part, as srcset entries are split on whitespace
+            [
+                '<img srcset="4&quot;onload=&quot;alert(1)&quot;x=&quot;.jpg 100w">',
+                'srcset',
+                '4"onload="alert(1)"x=".jpg 100w',
+            ],
+            // sizes is copied to the <source> tag
+            [
+                '<img src="5.jpg" sizes="X&quot; onload=&quot;alert(1)&quot; x=&quot;">',
+                'sizes',
+                'X" onload="alert(1)" x="',
+            ],
+            // Not just double quotes. Angle brackets and ampersands are also entity-decoded
+            [
+                '<img src="6.jpg" alt="&lt;script&gt;alert(1)&lt;/script&gt; &amp;amp; &amp;quot;">',
+                'alt',
+                '<script>alert(1)</script> &amp; &quot;',
+            ],
+        ];
+
+        foreach ([true, false] as $domClassAvailable) {
+            foreach ([true, false] as $mbAvailable) {
+                resetPretending();
+                if (!$domClassAvailable) {
+                    pretendClassNotExisting('\\DOMDocument');
+                }
+                if (!$mbAvailable) {
+                    pretendFunctionNotExisting('mb_convert_encoding');
+                }
+                $env = ' (DOMDocument: ' . ($domClassAvailable ? 'yes' : 'no') .
+                    ', mb_convert_encoding: ' . ($mbAvailable ? 'yes' : 'no') . ')';
+
+                foreach ($payloads as list($html, $carrier, $decodedValue)) {
+                    $output = PictureTags::replace($html);
+
+                    $this->assertStringContainsString('<picture>', $output, 'Test is not testing anything - no picture tag' . $env);
+
+                    $foundCarrier = false;
+                    foreach (self::parseElements($output) as list($tagName, $attributes)) {
+                        // 1. No new attributes may appear
+                        foreach (array_keys($attributes) as $attrName) {
+                            $this->assertStringStartsNotWith(
+                                'on',
+                                $attrName,
+                                'Attribute injection: <' . $tagName . ' ' . $attrName . '=...> in output: ' . $output . $env
+                            );
+                            $this->assertNotEquals('x', $attrName, 'Attribute injection in output: ' . $output . $env);
+                        }
+
+                        // 2. The value must survive the round trip unchanged
+                        //    (also catches over-escaping, ie double-encoding)
+                        if ($tagName == 'img' && isset($attributes[$carrier])) {
+                            $foundCarrier = true;
+                            $this->assertSame($decodedValue, $attributes[$carrier], 'Value was altered: ' . $output . $env);
+                        }
+                    }
+                    $this->assertTrue($foundCarrier, 'Attribute "' . $carrier . '" not found on <img> in output: ' . $output . $env);
+                }
+            }
+        }
+        resetPretending();
+    }
+
+    /**
+     * Run the callback with all combinations of DOMDocument / mb_convert_encoding being available
+     */
+    private function eachEnvironment($callback)
+    {
+        foreach ([true, false] as $domClassAvailable) {
+            foreach ([true, false] as $mbAvailable) {
+                resetPretending();
+                if (!$domClassAvailable) {
+                    pretendClassNotExisting('\\DOMDocument');
+                }
+                if (!$mbAvailable) {
+                    pretendFunctionNotExisting('mb_convert_encoding');
+                }
+                $env = ' (DOMDocument: ' . ($domClassAvailable ? 'yes' : 'no') .
+                    ', mb_convert_encoding: ' . ($mbAvailable ? 'yes' : 'no') . ')';
+                $callback($env);
+            }
+        }
+        resetPretending();
+    }
+
+    /**
+     * Legit entities must come out encoded exactly once - in all environments
+     */
+    public function testEntitiesAreEncodedExactlyOnce()
+    {
+        $tests = [
+            [
+                '<img src="x.jpg" alt="a &amp; b" title="Bob&#039;s &lt;3 &quot;q&quot;">',
+                '<picture><source srcset="x.jpg.webp" type="image/webp">' .
+                    '<img src="x.jpg" alt="a &amp; b" title="Bob&#039;s &lt;3 &quot;q&quot;" class="webpexpress-processed">' .
+                '</picture>'
+            ],
+            [
+                // non-ascii as numeric entity, mixed with a special char
+                '<img src="x.jpg" alt="&#1076; &quot;x&quot;">',
+                '<picture><source srcset="x.jpg.webp" type="image/webp">' .
+                    '<img src="x.jpg" alt="&#1076; &quot;x&quot;" class="webpexpress-processed">' .
+                '</picture>'
+            ],
+            [
+                // double encoded input = a literal "&quot;" text
+                '<img src="x.jpg" alt="&amp;quot;">',
+                '<picture><source srcset="x.jpg.webp" type="image/webp">' .
+                    '<img src="x.jpg" alt="&amp;quot;" class="webpexpress-processed">' .
+                '</picture>'
+            ],
+        ];
+        $this->eachEnvironment(function ($env) use ($tests) {
+            foreach ($tests as list($html, $expectedOutput)) {
+                $this->assertSame($expectedOutput, PictureTags::replace($html), $html . $env);
+            }
+        });
+    }
+
+    /**
+     * Running the output through again must not change it (the plugin runs the replacer in several filters)
+     */
+    public function testOutputIsStableWhenProcessedAgain()
+    {
+        $tests = [
+            '<img src="1.jpg" alt="X&quot; onload=&quot;alert(1)&quot; x=&quot;">',
+            '<img src="2.jpg" srcset="2.jpg 100w, 2-2.jpg 200w" alt="a &amp; b &lt;3 &#1076;">',
+            '<img src="3.jpg" title="Bob&#039;s">',
+        ];
+        $this->eachEnvironment(function ($env) use ($tests) {
+            foreach ($tests as $html) {
+                $once = PictureTags::replace($html);
+                $this->assertSame($once, PictureTags::replace($once), $html . $env);
+            }
+        });
+    }
+
+    /**
+     * Attributes we know nothing about are passed on faithfully
+     */
+    public function testUnknownAttributesArePreserved()
+    {
+        $this->eachEnvironment(function ($env) {
+            $this->assertSame(
+                '<picture><source srcset="1.jpg.webp" type="image/webp">' .
+                    '<img src="1.jpg" data-foo="1" x-on:load="y()" class="webpexpress-processed"></picture>',
+                PictureTags::replace('<img src="1.jpg" data-foo="1" x-on:load="y()">'),
+                $env
+            );
+        });
+    }
+
+    /**
+     * Urls returned by replaceUrl() are written to the <source> tag, and must be escaped
+     */
+    public function testUrlFromReplaceUrlIsEscaped()
+    {
+        $this->eachEnvironment(function ($env) {
+            $this->assertSame(
+                '<picture><source srcset="1.jpg.webp?a=1&amp;b=&quot;2" type="image/webp">' .
+                    '<img src="1.jpg" class="webpexpress-processed"></picture>',
+                PictureTagsQuoteInUrl::replace('<img src="1.jpg">'),
+                $env
+            );
+        });
     }
 
     public function testHtmlToUTF8()
