@@ -192,7 +192,7 @@ class PictureTagsTest extends TestCase
                 foreach ($payloads as list($html, $carrier, $decodedValue)) {
                     $output = PictureTags::replace($html);
 
-                    $this->assertStringContainsString('<picture>', $output, 'Test is not testing anything - no picture tag' . $env);
+                    $this->assertTrue(strpos($output, '<picture>') !== false, 'Test is not testing anything - no picture tag: ' . $output . $env);
 
                     $foundCarrier = false;
                     foreach (self::parseElements($output) as list($tagName, $attributes)) {
